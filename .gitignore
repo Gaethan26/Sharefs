@@ -4,3 +4,4 @@ ios/App/Pods/
 android/.gradle/
 android/app/build/
 server/api/.schema-v2
+.DS_Store

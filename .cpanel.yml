@@ -9,3 +9,6 @@ deployment:
     - /bin/mkdir -p $DEPLOYPATH/eggs
     - /bin/cp -f www/eggs/* $DEPLOYPATH/eggs/
     - /bin/cp -f server/api/index.php server/api/lib.php server/api/catalog.php server/api/match.php server/api/config.sample.php server/api/.htaccess $DEPLOYPATH/api/
+    # Quiz IA (Celia) : ne pas supprimer
+    - /bin/cp -f server/api/ai_quiz.php server/api/ai_worker.php server/api/ai_feedback.php $DEPLOYPATH/api/
+    - /bin/cp -f www/ai-loader.js $DEPLOYPATH/

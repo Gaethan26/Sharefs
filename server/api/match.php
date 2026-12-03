@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . '/ai_quiz.php';
 /* =========================================================================
    Jeu 1v1 « Genre tu l'as vu !? »
    - Pierre, feuille, ciseaux : le gagnant choisit 5 œuvres pour son adversaire
@@ -411,7 +412,7 @@ function story_questions(array $w, array $others): array {
   return $out;
 }
 
-function make_quiz(array $work, array $picks, array $uids): array {
+function make_quiz_classic(array $work, array $picks, array $uids): array {
   // 4 questions sur ce qu'il se passe dans l'œuvre quand les données le permettent, complétées par des questions de fiche
   $full = function (array $w): array { try { return array_merge($w, catalog_work($w['id'])); } catch (Throwable $e) { return $w; } };
   $w = $full($work); $others = [];
@@ -500,4 +501,9 @@ function make_quiz_meta(array $work, array $picks, array $uids): array {
     $qs[] = ['q' => $x['q'], 'opts' => ['Vrai', 'Faux'], 'ans' => $x['ok'] ? 0 : 1];
   }
   return array_slice($qs, 0, 5);
+}
+
+/* ---------- Questions IA (ai_quiz.php) : IA d'abord, Snake si elles arrivent, questions classiques sinon ---------- */
+function make_quiz($work, $picks = [], $uids = []): array {
+  return ai_make_quiz($work, $picks, $uids, fn() => make_quiz_classic($work, $picks, $uids));
 }
