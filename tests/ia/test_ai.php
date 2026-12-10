@@ -98,9 +98,44 @@ ok(!in_array($q0, array_column(ai_feedback_export(), 'q'), true) && ai_quiz_avai
    'revue : une question rejetée par Gaethan n\'est plus servie ni utilisée, même aimée des joueurs');
 ok(!in_array($target, array_column(ai_review_list(50), 'id'), true), 'revue : une question déjà revue ne revient pas');
 $n0 = (int) aq("SELECT COUNT(*) FROM ai_votes WHERE user_id = '__admin__'")->fetchColumn();
-$outp = shell_exec('printf "o\\nn\\na\\nq\\n" | python3 ' . escapeshellarg("$kit/sharefs_worker.py") . ' --review 2>&1');
+$outp = shell_exec('printf "o\\nn\\n2\\na\\nq\\n" | python3 ' . escapeshellarg("$kit/sharefs_worker.py") . ' --review 2>&1');
 ok((int) aq("SELECT COUNT(*) FROM ai_votes WHERE user_id = '__admin__'")->fetchColumn() === $n0 + 1 && str_contains((string) $outp, 'annulé'),
-   'celia review : o / n / annuler / quitter au clavier');
+   'celia review : o / n + motif / annuler / quitter au clavier');
+
+/* Corrections et motifs */
+$row = aq("SELECT id, q, opts, ans FROM ai_questions WHERE id NOT IN (SELECT question_id FROM ai_votes WHERE user_id = '__admin__') LIMIT 1")->fetch();
+$o = json_decode($row['opts'], true); $na = ((int) $row['ans'] + 1) % 4;
+[$c] = http('POST', 'review', $key, ['id' => (int) $row['id'], 'vote' => 1, 'edit' => ['q' => $row['q'], 'opts' => $o, 'ans' => $na]]);
+$ex = array_values(array_filter(ai_feedback_export(), fn($r) => $r['q'] === $row['q']));
+ok($c === 200 && (int) aq('SELECT ans FROM ai_questions WHERE id = ?', [$row['id']])->fetchColumn() === $na && $ex && $ex[0]['ans'] === $na,
+   'revue : bonne réponse corrigée, exportée corrigée pour l\'entraînement');
+[$c, $j] = http('POST', 'review', $key, ['id' => (int) $row['id'], 'vote' => 1, 'edit' => ['q' => $row['q'], 'opts' => [$o[0], $o[0], $o[2], $o[3]], 'ans' => 0]]);
+[$c2, $j2] = http('POST', 'review', $key, ['id' => (int) $row['id'], 'vote' => 1, 'edit' => ['q' => $row['q'] . ' ' . $o[$na], 'opts' => $o, 'ans' => $na]]);
+ok($c === 400 && ($j['error'] ?? '') === 'duplicate_choices' && $c2 === 400 && ($j2['error'] ?? '') === 'answer_in_question',
+   'revue : correction invalide refusée (choix en double, réponse dans la question)');
+$row2 = aq("SELECT id FROM ai_questions WHERE id NOT IN (SELECT question_id FROM ai_votes WHERE user_id = '__admin__') LIMIT 1")->fetchColumn();
+http('POST', 'review', $key, ['id' => (int) $row2, 'vote' => -1, 'reason' => 'fuite']);
+[, $j] = http('GET', 'review', $key);
+ok(($j['stats']['reasons']['fuite'] ?? 0) === 1 && $j['stats']['corrected'] === 1,
+   'revue : motifs de rejet et corrections comptés');
+
+/* Questionnaire sans questions qui s'entrechoquent */
+aq("INSERT INTO ai_works (work_id, t, ti, requested_at) VALUES ('test-choc', 'f', 'Inception', UTC_TIMESTAMP())");
+$mk = fn($q, $g) => ['q' => $q, 'opts' => [$g, "Faux1 $q", "Faux2 $q", "Faux3 $q"], 'ans' => 0];
+ai_quiz_store('test-choc', [$mk('Qui conçoit les labyrinthes des rêves ?', 'Ariadne'), $mk("Que fabrique Ariadne pour l'équipe ?", 'Un labyrinthe'),
+  $mk('Qui sabote les missions ?', 'Mal'), $mk('Que fait Mal à la fin du film ?', 'Elle saute'), $mk('Quel objet sert de totem ?', 'Une toupie'),
+  $mk('Où se déroule le deuxième niveau ?', 'Dans un hôtel'), $mk('Dans quel état est la forteresse ?', 'Enneigée')]);
+$bad = 0; $short = 0;
+for ($i = 0; $i < 40; $i++) {
+  db()->beginTransaction(); $qs = ai_quiz_take('test-choc', ["choc-$i"], 5); db()->rollBack();
+  $t = implode(' | ', array_column($qs, 'q'));
+  if ((str_contains($t, 'labyrinthes') && str_contains($t, 'fabrique Ariadne')) || (str_contains($t, 'sabote') && str_contains($t, 'Que fait Mal'))) $bad++;
+  if (count($qs) !== 5) $short++;
+}
+ok($bad === 0 && $short === 0, "questionnaire : jamais deux questions qui se donnent la réponse (40 tirages, toujours 5 questions)");
+ok(ai_collide(['q' => 'Qui aide Jean-Pierre ?', 'good' => 'Élise'], ['q' => "Que vole Elise ?", 'good' => 'Une clé'])
+   && !ai_collide(['q' => 'Qui aide Cobb ?', 'good' => 'Arthur'], ['q' => 'Où vit Mal ?', 'good' => 'À Paris']),
+   'questionnaire : détection insensible aux accents, sans faux positif');
 
 $zzz = ['id' => 'igdb-10', 't' => 'j', 'ti' => 'Zzz Two', 'y' => 2021, 'c' => 'X'];
 [$r] = choose($zzz, [$zzz], $uids, $classic);

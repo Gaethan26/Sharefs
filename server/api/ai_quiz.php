@@ -8,7 +8,7 @@ declare(strict_types=1);
    - Mac éteint, plus de 3 min d'attente ou génération impossible : questions classiques
    ========================================================================= */
 
-const AI_SCHEMA_MARK = __DIR__ . '/.ai-schema-v3';
+const AI_SCHEMA_MARK = __DIR__ . '/.ai-schema-v4';
 const AI_HEARTBEAT = __DIR__ . '/.ai-heartbeat';
 const AI_POOL_MIN = 15;     // questions minimum par œuvre demandée
 const AI_POOL_MAX = 60;     // plafond pour les œuvres très jouées
@@ -52,6 +52,10 @@ function ai_schema(): void {
   aq("CREATE TABLE IF NOT EXISTS ai_seen (
       question_id INT UNSIGNED NOT NULL, user_id VARCHAR(64) NOT NULL, seen_at DATETIME NOT NULL,
       PRIMARY KEY (question_id, user_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+  aq("CREATE TABLE IF NOT EXISTS ai_review_notes (
+      question_id INT UNSIGNED NOT NULL PRIMARY KEY, reason VARCHAR(20) NOT NULL DEFAULT '', edited TINYINT NOT NULL DEFAULT 0,
+      created_at DATETIME NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
   @file_put_contents(AI_SCHEMA_MARK, date('c'));
 }
@@ -123,17 +127,51 @@ function ai_should_wait(string $workId): bool {
   return true;
 }
 
-/* Prend $n questions jamais vues par ces joueurs (dans la transaction de la partie : marquées vues seulement si elle aboutit) */
+/* ---------- Questions qui « s'entrechoquent » : l'une donne la réponse de l'autre ---------- */
+const AI_STOP = ['les','des','une','un','la','le','du','de','sur','par','est','son','ses','sa','aux','qui','que','quoi','dans','sous',
+  'avec','pour','sans','vers','chez','entre','comme','mais','leur','leurs','elle','elles','cette','celui','celle','tout','tous','plus',
+  'moins','tres','bien','etre','avoir','fait','quel','quelle','quels','quelles','pourquoi','comment','ou','il','ils','au','en','et','a',
+  'the','and','of','lors','apres','avant','pendant','alors','dont','ce','ces','se','ne','pas','on','y'];
+function ai_norm(string $s): string {
+  $s = mb_strtolower($s);
+  $s = strtr($s, ['à'=>'a','â'=>'a','ä'=>'a','á'=>'a','ã'=>'a','ç'=>'c','é'=>'e','è'=>'e','ê'=>'e','ë'=>'e','î'=>'i','ï'=>'i','í'=>'i',
+    'ô'=>'o','ö'=>'o','ó'=>'o','õ'=>'o','ù'=>'u','û'=>'u','ü'=>'u','ú'=>'u','ÿ'=>'y','ñ'=>'n','œ'=>'oe','æ'=>'ae','’'=>"'"]);
+  return trim(preg_replace('/[^a-z0-9]+/', ' ', $s));
+}
+function ai_words(string $s): array {
+  return array_values(array_filter(explode(' ', ai_norm($s)), fn($w) => strlen($w) >= 3 && !in_array($w, AI_STOP, true)));
+}
+/* $a et $b : ['q' => intitulé, 'good' => bonne réponse] */
+function ai_collide(array $a, array $b): bool {
+  $ga = ai_norm($a['good']); $gb = ai_norm($b['good']);
+  if ($ga !== '' && $ga === $gb) return true;                               // même réponse deux fois
+  foreach ([[$a, $b], [$b, $a]] as [$x, $y]) {
+    $qy = ' ' . ai_norm($y['q']) . ' ';
+    $g = ai_norm($x['good']);
+    if (strlen($g) >= 4 && strpos($qy, " $g ") !== false) return true;       // la réponse de l'une est écrite dans l'autre
+    $w = ai_words($x['good']);
+    if ($w && count(array_filter($w, fn($t) => strpos($qy, " $t ") !== false)) / count($w) >= (count($w) <= 2 ? 1 : .75)) return true;
+  }
+  return false;                                    // les quasi-doublons sont déjà écartés à la génération (Mac)
+}
+
+/* Prend $n questions jamais vues par ces joueurs, qui ne se donnent pas la réponse entre elles
+   (dans la transaction de la partie : marquées vues seulement si elle aboutit) */
 function ai_quiz_take(string $workId, array $uids, int $n = 5): array {
   [$sql, $p] = ai_unseen_sql($uids);
-  $rows = q('SELECT id, q, opts, ans FROM ai_questions WHERE work_id = ?' . $sql . ' ORDER BY RAND() LIMIT ' . max(1, min(10, $n)),
+  $n = max(1, min(10, $n));
+  $rows = q('SELECT id, q, opts, ans FROM ai_questions WHERE work_id = ?' . $sql . ' ORDER BY RAND() LIMIT 40',
     array_merge([$workId], $p))->fetchAll();
-  $out = [];
+  $out = []; $picked = [];
   foreach ($rows as $r) {
+    if (count($out) >= $n) break;
     $opts = json_decode($r['opts'], true);
     if (!is_array($opts) || count($opts) !== 4) continue;
     $good = $opts[(int) $r['ans']];
-    shuffle($opts);                                               // ordre différent à chaque partie
+    $me = ['q' => $r['q'], 'good' => $good];
+    foreach ($picked as $o) if (ai_collide($me, $o)) continue 2;            // le questionnaire reste un vrai test
+    $picked[] = $me;
+    shuffle($opts);                                                          // ordre différent à chaque partie
     $out[] = ['q' => $r['q'], 'opts' => array_values($opts), 'ans' => array_search($good, $opts, true)];
     foreach ($uids as $u) q('INSERT IGNORE INTO ai_seen (question_id, user_id, seen_at) VALUES (?, ?, UTC_TIMESTAMP())', [$r['id'], $u]);
   }
@@ -233,18 +271,48 @@ function ai_review_list(int $limit = 20): array {
   return $rows;
 }
 
-function ai_review_vote(int $id, int $vote): bool {
+const AI_REASONS = ['question', 'reponse', 'choix', 'facile', 'fuite', 'autre'];
+/* Vote décisif de Gaethan. Correction possible avant validation : intitulé, choix, bonne réponse.
+   Motif de rejet : question floue, réponse fausse, mauvais choix, trop facile, dévoile une autre question. */
+function ai_review_vote(int $id, int $vote, string $reason = '', ?array $edit = null): bool {
   if (!in_array($vote, [-1, 0, 1], true)) fail(400, 'bad_vote');
-  if (!aq('SELECT 1 FROM ai_questions WHERE id = ?', [$id])->fetchColumn()) fail(404, 'unknown_question');
-  if ($vote === 0) aq('DELETE FROM ai_votes WHERE question_id = ? AND user_id = ?', [$id, AI_ADMIN]);
-  else aq('REPLACE INTO ai_votes (question_id, user_id, vote, created_at) VALUES (?, ?, ?, UTC_TIMESTAMP())', [$id, AI_ADMIN, $vote]);
+  $row = aq('SELECT work_id, q, opts, ans FROM ai_questions WHERE id = ?', [$id])->fetch();
+  if (!$row) fail(404, 'unknown_question');
+  if ($vote === 0) {
+    aq('DELETE FROM ai_votes WHERE question_id = ? AND user_id = ?', [$id, AI_ADMIN]);
+    aq('DELETE FROM ai_review_notes WHERE question_id = ?', [$id]);
+    return true;
+  }
+  $edited = 0;
+  if ($vote === 1 && $edit) {
+    $qt = ai_clean_text($edit['q'] ?? $row['q']);
+    $opts = array_values(array_map('ai_clean_text', (array) ($edit['opts'] ?? json_decode($row['opts'], true))));
+    $ans = $edit['ans'] ?? (int) $row['ans'];
+    if (mb_strlen($qt) < 10 || mb_strlen($qt) > 300 || count($opts) !== 4 || !is_int($ans) || $ans < 0 || $ans > 3) fail(400, 'bad_edit');
+    if (count(array_unique(array_map('mb_strtolower', $opts))) !== 4) fail(400, 'duplicate_choices');
+    foreach ($opts as $o) if ($o === '' || mb_strlen($o) > 120) fail(400, 'bad_edit');
+    if (mb_strlen($opts[$ans]) >= 3 && mb_stripos($qt, $opts[$ans]) !== false) fail(400, 'answer_in_question');
+    $edited = (int) ($qt !== $row['q'] || $opts !== json_decode($row['opts'], true) || $ans !== (int) $row['ans']);
+    if ($edited) {
+      try {
+        aq('UPDATE ai_questions SET q = ?, opts = ?, ans = ?, qhash = ? WHERE id = ?',
+          [$qt, json_encode($opts, JSON_UNESCAPED_UNICODE), $ans, ai_qhash($row['work_id'], $qt), $id]);
+      } catch (PDOException $e) { fail(409, 'duplicate_question'); }
+    }
+  }
+  $reason = $vote < 0 && in_array($reason, AI_REASONS, true) ? $reason : '';
+  aq('REPLACE INTO ai_votes (question_id, user_id, vote, created_at) VALUES (?, ?, ?, UTC_TIMESTAMP())', [$id, AI_ADMIN, $vote]);
+  aq('REPLACE INTO ai_review_notes (question_id, reason, edited, created_at) VALUES (?, ?, ?, UTC_TIMESTAMP())', [$id, $reason, $edited]);
   return true;
 }
 
 function ai_review_stats(): array {
   $r = aq("SELECT (SELECT COUNT(*) FROM ai_questions) AS total,
       (SELECT COUNT(DISTINCT question_id) FROM ai_votes WHERE user_id = '__admin__') AS reviewed")->fetch();
-  return ['total' => (int) $r['total'], 'reviewed' => (int) $r['reviewed'], 'validated' => count(ai_feedback_export())];
+  $reasons = [];
+  foreach (aq("SELECT reason, COUNT(*) AS n FROM ai_review_notes WHERE reason <> '' GROUP BY reason")->fetchAll() as $x) $reasons[$x['reason']] = (int) $x['n'];
+  return ['total' => (int) $r['total'], 'reviewed' => (int) $r['reviewed'], 'validated' => count(ai_feedback_export()),
+    'corrected' => (int) aq('SELECT COUNT(*) FROM ai_review_notes WHERE edited = 1')->fetchColumn(), 'reasons' => (object) $reasons];
 }
 
 /* Texte brut uniquement : pas de balise ni de caractère de contrôle (défense en profondeur contre l'injection HTML) */

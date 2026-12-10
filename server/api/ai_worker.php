@@ -4,7 +4,7 @@ declare(strict_types=1);
    GET  ai_worker.php?action=pending    œuvres à traiter
    POST ai_worker.php?action=questions  {"work_id": "...", "questions": [{"q", "opts": [4], "ans"}]}
    GET  ai_worker.php?action=export     questions validées (données d'entraînement)
-   GET  ai_worker.php?action=review     questions à passer en revue (celia review) ; POST {"id", "vote": 1 | -1 | 0} */
+   GET  ai_worker.php?action=review     questions à passer en revue (celia review) ; POST {"id", "vote": 1 | -1 | 0, "reason"?, "edit"?: {"q", "opts", "ans"}} */
 require __DIR__ . '/lib.php';
 require __DIR__ . '/ai_quiz.php';
 
@@ -20,7 +20,8 @@ try {
   if ($method === 'GET' && $action === 'review') { ai_schema(); out(['questions' => ai_review_list(20), 'stats' => ai_review_stats()]); }
   if ($method === 'POST' && $action === 'review') {
     ai_schema(); $b = body();
-    out(['ok' => ai_review_vote((int) ($b['id'] ?? 0), (int) ($b['vote'] ?? 99))]);
+    $edit = isset($b['edit']) && is_array($b['edit']) ? $b['edit'] : null;
+    out(['ok' => ai_review_vote((int) ($b['id'] ?? 0), (int) ($b['vote'] ?? 99), (string) ($b['reason'] ?? ''), $edit)]);
   }
   if ($method === 'POST' && $action === 'questions') {
     $b = body();
