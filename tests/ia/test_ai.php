@@ -83,6 +83,25 @@ $ctx = stream_context_create(['http' => ['method' => 'POST', 'ignore_errors' => 
 preg_match('#HTTP/\S+ (\d+)#', $http_response_header[0] ?? '', $m);
 ok(in_array((int) ($m[1] ?? 0), [401, 501], true), 'vote sans session de l\'app : refusé');
 
+/* Revue par Gaethan (celia review) */
+$list = ai_review_list(50);
+$ids = array_column($list, 'id');
+$target = (int) aq('SELECT id FROM ai_questions WHERE qhash = ?', [ai_qhash('tmdb-movie-1', $q1)])->fetchColumn();
+ok(count($list) > 0 && in_array($target, $ids, true) && isset($list[0]['opts'][3]), 'revue : liste des questions à revoir, avec leurs choix');
+ok($list[0]['up'] + $list[0]['down'] > 0, 'revue : les questions déjà votées par les joueurs passent en premier');
+ai_review_vote($target, 1);
+ok(in_array($q1, array_column(ai_feedback_export(), 'q'), true), 'revue : une question validée par Gaethan part à l\'entraînement, même rejetée par les joueurs');
+ok(ai_quiz_available('tmdb-movie-1', ['user-new2']) === $before, 'revue : et elle est de nouveau servie');
+$q0id = (int) aq('SELECT id FROM ai_questions WHERE qhash = ?', [ai_qhash('tmdb-movie-1', $q0)])->fetchColumn();
+ai_review_vote($q0id, -1);
+ok(!in_array($q0, array_column(ai_feedback_export(), 'q'), true) && ai_quiz_available('tmdb-movie-1', ['user-new2']) === $before - 1,
+   'revue : une question rejetée par Gaethan n\'est plus servie ni utilisée, même aimée des joueurs');
+ok(!in_array($target, array_column(ai_review_list(50), 'id'), true), 'revue : une question déjà revue ne revient pas');
+$n0 = (int) aq("SELECT COUNT(*) FROM ai_votes WHERE user_id = '__admin__'")->fetchColumn();
+$outp = shell_exec('printf "o\\nn\\na\\nq\\n" | python3 ' . escapeshellarg("$kit/sharefs_worker.py") . ' --review 2>&1');
+ok((int) aq("SELECT COUNT(*) FROM ai_votes WHERE user_id = '__admin__'")->fetchColumn() === $n0 + 1 && str_contains((string) $outp, 'annulé'),
+   'celia review : o / n / annuler / quitter au clavier');
+
 $zzz = ['id' => 'igdb-10', 't' => 'j', 'ti' => 'Zzz Two', 'y' => 2021, 'c' => 'X'];
 [$r] = choose($zzz, [$zzz], $uids, $classic);
 for ($i = 0; $i < 4 && !aq("SELECT generated_at FROM ai_works WHERE work_id = 'igdb-10'")->fetchColumn(); $i++) worker($kit);

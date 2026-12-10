@@ -3,7 +3,8 @@ declare(strict_types=1);
 /* Point d'entrée du worker IA (Mac) — authentifié par la clé 'ai_worker_key' de config.php
    GET  ai_worker.php?action=pending    œuvres à traiter
    POST ai_worker.php?action=questions  {"work_id": "...", "questions": [{"q", "opts": [4], "ans"}]}
-   GET  ai_worker.php?action=export     questions validées par les joueurs (données d'entraînement) */
+   GET  ai_worker.php?action=export     questions validées (données d'entraînement)
+   GET  ai_worker.php?action=review     questions à passer en revue (celia review) ; POST {"id", "vote": 1 | -1 | 0} */
 require __DIR__ . '/lib.php';
 require __DIR__ . '/ai_quiz.php';
 
@@ -16,6 +17,11 @@ try {
   $action = (string) ($_GET['action'] ?? '');
   if ($method === 'GET' && $action === 'pending') out(['works' => ai_quiz_pending(5)]);
   if ($method === 'GET' && $action === 'export') { ai_schema(); out(['questions' => ai_feedback_export()]); }
+  if ($method === 'GET' && $action === 'review') { ai_schema(); out(['questions' => ai_review_list(20), 'stats' => ai_review_stats()]); }
+  if ($method === 'POST' && $action === 'review') {
+    ai_schema(); $b = body();
+    out(['ok' => ai_review_vote((int) ($b['id'] ?? 0), (int) ($b['vote'] ?? 99))]);
+  }
   if ($method === 'POST' && $action === 'questions') {
     $b = body();
     out(['added' => ai_quiz_store((string) ($b['work_id'] ?? ''), (array) ($b['questions'] ?? []))]);

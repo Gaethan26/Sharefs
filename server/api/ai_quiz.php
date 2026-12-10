@@ -82,9 +82,12 @@ function ai_quiz_request(array $works): void {
   }
 }
 
-/* Questions jamais vues par ces joueurs, et jamais rejetées par les joueurs (au moins 2 👎, plus de 👎 que de 👍) */
-const AI_REJECTED_SQL = ' AND id NOT IN (SELECT question_id FROM ai_votes GROUP BY question_id
-  HAVING SUM(vote < 0) >= 2 AND SUM(vote < 0) > SUM(vote > 0))';
+/* Questions jamais vues par ces joueurs, ni rejetées : par Gaethan (celia review, décisif),
+   ou par les joueurs (au moins 2 👎 et plus de 👎 que de 👍, sauf si Gaethan l'a validée) */
+const AI_ADMIN = '__admin__';
+const AI_REJECTED_SQL = " AND id NOT IN (SELECT question_id FROM ai_votes GROUP BY question_id
+  HAVING SUM(user_id = '__admin__' AND vote < 0) > 0
+      OR (SUM(user_id = '__admin__' AND vote > 0) = 0 AND SUM(vote < 0) >= 2 AND SUM(vote < 0) > SUM(vote > 0)))";
 function ai_unseen_sql(array $uids): array {
   if (!$uids) return [AI_REJECTED_SQL, []];
   return [AI_REJECTED_SQL . ' AND id NOT IN (SELECT question_id FROM ai_seen WHERE user_id IN ('
@@ -204,14 +207,44 @@ function ai_feedback_vote(string $workId, string $qt, int $vote, string $uid): b
   return true;
 }
 
-/* Questions validées par les joueurs (au moins un 👍, deux fois plus de 👍 que de 👎) : pour l'entraînement */
+/* Questions validées pour l'entraînement : validées par Gaethan (celia review),
+   ou par les joueurs (au moins un 👍, deux fois plus de 👍 que de 👎) et non rejetées par Gaethan */
 function ai_feedback_export(): array {
-  $rows = aq('SELECT qq.work_id, w.t, w.ti, qq.q, qq.opts, qq.ans, SUM(v.vote > 0) AS up, SUM(v.vote < 0) AS down
+  $rows = aq("SELECT qq.work_id, w.t, w.ti, qq.q, qq.opts, qq.ans, SUM(v.vote > 0) AS up, SUM(v.vote < 0) AS down,
+        SUM(v.user_id = '__admin__' AND v.vote > 0) AS admin_ok, SUM(v.user_id = '__admin__' AND v.vote < 0) AS admin_ko
       FROM ai_questions qq JOIN ai_votes v ON v.question_id = qq.id JOIN ai_works w ON w.work_id = qq.work_id
       GROUP BY qq.id, qq.work_id, w.t, w.ti, qq.q, qq.opts, qq.ans
-      HAVING up >= 1 AND up >= 2 * down ORDER BY up DESC LIMIT 20000')->fetchAll();
+      HAVING admin_ko = 0 AND (admin_ok > 0 OR (up >= 1 AND up >= 2 * down))
+      ORDER BY admin_ok DESC, up DESC LIMIT 20000")->fetchAll();
   foreach ($rows as &$r) { $r['opts'] = json_decode($r['opts'], true); $r['ans'] = (int) $r['ans']; $r['up'] = (int) $r['up']; $r['down'] = (int) $r['down']; }
   return $rows;
+}
+
+/* ---------- Revue par Gaethan (celia review, via le worker authentifié par clé) ---------- */
+function ai_review_list(int $limit = 20): array {
+  $rows = aq("SELECT qq.id, w.t, w.ti, qq.q, qq.opts, qq.ans,
+        (SELECT COUNT(*) FROM ai_votes v WHERE v.question_id = qq.id AND v.vote > 0 AND v.user_id <> '__admin__') AS up,
+        (SELECT COUNT(*) FROM ai_votes v WHERE v.question_id = qq.id AND v.vote < 0 AND v.user_id <> '__admin__') AS down
+      FROM ai_questions qq JOIN ai_works w ON w.work_id = qq.work_id
+      WHERE qq.id NOT IN (SELECT question_id FROM ai_votes WHERE user_id = '__admin__')
+      ORDER BY (SELECT COUNT(*) FROM ai_votes v WHERE v.question_id = qq.id) DESC, qq.id DESC
+      LIMIT " . max(1, min(50, $limit)))->fetchAll();
+  foreach ($rows as &$r) { $r['opts'] = json_decode($r['opts'], true); $r['ans'] = (int) $r['ans']; $r['id'] = (int) $r['id']; }
+  return $rows;
+}
+
+function ai_review_vote(int $id, int $vote): bool {
+  if (!in_array($vote, [-1, 0, 1], true)) fail(400, 'bad_vote');
+  if (!aq('SELECT 1 FROM ai_questions WHERE id = ?', [$id])->fetchColumn()) fail(404, 'unknown_question');
+  if ($vote === 0) aq('DELETE FROM ai_votes WHERE question_id = ? AND user_id = ?', [$id, AI_ADMIN]);
+  else aq('REPLACE INTO ai_votes (question_id, user_id, vote, created_at) VALUES (?, ?, ?, UTC_TIMESTAMP())', [$id, AI_ADMIN, $vote]);
+  return true;
+}
+
+function ai_review_stats(): array {
+  $r = aq("SELECT (SELECT COUNT(*) FROM ai_questions) AS total,
+      (SELECT COUNT(DISTINCT question_id) FROM ai_votes WHERE user_id = '__admin__') AS reviewed")->fetch();
+  return ['total' => (int) $r['total'], 'reviewed' => (int) $r['reviewed'], 'validated' => count(ai_feedback_export())];
 }
 
 /* Texte brut uniquement : pas de balise ni de caractère de contrôle (défense en profondeur contre l'injection HTML) */
